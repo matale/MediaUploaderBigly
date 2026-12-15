@@ -67,7 +67,7 @@ The target directory for uploads must be configured in the plugin settings.
 4.  Enter a **Name** for the repository (e.g., "Media Uploader Repo").
 5.  Enter the **Repository URL**:
     ```
-    https://raw.githubusercontent.com/TheAnonymous/MediaUploader/refs/heads/main/manifest.json
+    https://raw.githubusercontent.com/matale/MediaUploaderBigly/refs/heads/main/manifest.json
     ```
 6.  Click **Save**.
 7.  Go back to the **Catalog** tab within Plugins.
@@ -80,7 +80,7 @@ The target directory for uploads must be configured in the plugin settings.
 
 *If the repository method fails or you prefer manual installation:*
 
-1.  Download the `Jellyfin.Plugin.MediaUploader_x.x.x.x.zip` file from the [Plugin Releases Page](https://github.com/TheAnonymous/MediaUploader/releases).
+1.  Download the `Jellyfin.Plugin.MediaUploader_x.x.x.x.zip` file from the [Plugin Releases Page](https://github.com/matale/MediaUploaderBigly/releases).
 2.  **Stop** your Jellyfin server.
 3.  Create a folder named `Jellyfin.Plugin.MediaUploader` inside your server's `plugins` directory.
     * **Common Plugin Directory Locations:**
@@ -148,36 +148,38 @@ Upload endpoints require authentication unless the administrator turned off **Re
 If you want to build the plugin yourself:
 
 1.  **Prerequisites:**
-    * .NET 8 SDK ([https://dotnet.microsoft.com/download/dotnet/8.0](https://dotnet.microsoft.com/download/dotnet/8.0))
+    * .NET 8 SDK ([https://dotnet.microsoft.com/download/dotnet/8.0](https://dotnet.microsoft.com/download/dotnet/8.0)). `global.json` pins the 8.0 SDK; with only a newer SDK installed, see [Local testing](#local-testing).
     * Git
 2.  **Clone the repository:**
-    ```bash
-    git clone YOUR_REPOSITORY_URL_HERE
-    cd [repository-folder]
+    ```powershell
+    git clone https://github.com/matale/MediaUploaderBigly.git
+    cd MediaUploaderBigly
     ```
-    *(Replace `YOUR_REPOSITORY_URL_HERE`)*
-3.  **Ensure `global.json` uses .NET 8 SDK:** Create or modify `global.json` in the root directory:
-    ```json
-    {
-      "sdk": {
-        "version": "8.0.200", // Or your installed 8.0.xxx version
-        "rollForward": "latestMinor",
-        "allowPrerelease": false
-      }
-    }
+3.  **Build:**
+    ```powershell
+    dotnet publish Jellyfin.Plugin.MediaUploader/Jellyfin.Plugin.MediaUploader.csproj --configuration Release --output publish
     ```
-4.  **Restore dependencies:**
-    ```bash
-    dotnet restore
-    ```
-5.  **Build and Package:**
-    * Ensure the `build.ps1` script is present in the root directory. (You might need to create it using the previously provided code if cloning fresh).
-    * Run the build script from PowerShell:
-        ```powershell
-        Set-ExecutionPolicy Bypass -Scope Process -Force; .\build.ps1 -Configuration Release
-        ```
-    * This will create a `dist` folder containing the installable `Jellyfin.Plugin.MediaUploader_x.x.x.x.zip` file.
-6.  **Install:** Follow the **Manual Installation** steps under the "Installation" section using the files from the `dist` folder (extracting recommended).
+    The plugin is `publish\Jellyfin.Plugin.MediaUploader.dll`. It is the only file Jellyfin needs; the other DLLs in `publish` are libraries Jellyfin already provides.
+4.  **Install:** Follow the **Manual Installation** steps under [Installation](#installation), copying `Jellyfin.Plugin.MediaUploader.dll` into the plugin folder.
+
+## Publishing a release
+
+Releases are built by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)). Push a tag of the form `vX.Y.Z`:
+
+```powershell
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+The workflow then:
+
+1.  Builds the plugin with .NET 8 and sets its version from the tag (`v1.2.0` becomes `1.2.0.0`, the version Jellyfin shows).
+2.  Zips the DLL as `Jellyfin.Plugin.MediaUploader_1.2.0.0.zip`.
+3.  Creates a release on the [Releases page](https://github.com/matale/MediaUploaderBigly/releases) with the zip attached. The release notes list the zip's MD5 checksum and the changes since the previous release.
+
+To offer the new version through the plugin repository, add an entry to the `versions` list in [`manifest.json`](manifest.json) with the new `version`, a `changelog`, the release zip's download URL as `sourceUrl`, the MD5 checksum from the release notes as `checksum`, and a `timestamp`, then commit it to `main`.
+
+A tag that does not look like `vX.Y.Z` fails the workflow without creating a release. If a run fails, delete the tag (`git push origin :refs/tags/v1.2.0` and `git tag -d v1.2.0`), fix the problem and push the tag again.
 
 ## Contributing
 
