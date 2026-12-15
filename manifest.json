@@ -4,9 +4,17 @@
         "name": "Media Uploader",
         "description": "Allows uploading media files directly via a web interface using a dedicated page and API key.",
         "overview": "Allows uploading media files directly via a web interface using a dedicated page and API key. Configure the target path in the plugin settings. Access the upload page via the link shown in the settings.",
-        "owner": "TheAnonymous",
+        "owner": "matale",
         "category": "General",
         "versions": [
+            {
+                "version": "1.1.0.0",
+                "changelog": "- Chunked, resumable uploads of any size, also behind reverse proxies\n- Multiple files at once with per-file and overall progress\n- Uploads require an API key by default (can be turned off)\n- Existing files are never overwritten; partial uploads stay in a hidden temp folder\n- New chunk size and API key settings",
+                "targetAbi": "10.10.0.0",
+                "sourceUrl": "https://github.com/matale/MediaUploaderBigly/releases/download/v1.1.0/Jellyfin.Plugin.MediaUploader_1.1.0.0.zip",
+                "checksum": "cc54d950c36497f16b8ef1c9124e41f7",
+                "timestamp": "2026-12-15T05:28:03Z"
+            },
             {
                 "version": "1.0.0.0",
                 "changelog": "- Initial release\n- File upload via API and standalone page\n- Configurable target path",
