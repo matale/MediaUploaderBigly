@@ -194,9 +194,3 @@ With only a newer .NET SDK installed, build a copy of the repository without `gl
 ```powershell
 & 'C:\Program Files\Jellyfin\Server\jellyfin.exe' --datadir .\jf\data --configdir .\jf\config --cachedir .\jf\cache --logdir .\jf\log --nowebclient
 ```
-
-<!-- github-cicd-policy -->
-## Local validation policy
-
-This repository does not use GitHub Actions or any other GitHub-hosted CI/CD. Run tests, linters, builds, and all other checks locally before merging. A documented successful local test run is sufficient for review and merge.
-<!-- /github-cicd-policy -->
