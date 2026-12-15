@@ -1,0 +1,72 @@
+name: Release
+
+# Push a tag such as v1.2.0 to build the plugin and publish it as a GitHub release.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Work out version
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$tag' must look like v1.2.3"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "assembly=$version.0" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: >
+          dotnet publish Jellyfin.Plugin.MediaUploader/Jellyfin.Plugin.MediaUploader.csproj
+          --configuration Release
+          --output publish
+          -p:Version=${{ steps.version.outputs.version }}
+          -p:AssemblyVersion=${{ steps.version.outputs.assembly }}
+          -p:FileVersion=${{ steps.version.outputs.assembly }}
+
+      - name: Package
+        id: package
+        run: |
+          zip="Jellyfin.Plugin.MediaUploader_${{ steps.version.outputs.assembly }}.zip"
+          mkdir -p dist
+          zip -j "dist/$zip" publish/Jellyfin.Plugin.MediaUploader.dll
+          md5=$(md5sum "dist/$zip" | cut -d' ' -f1)
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          echo "md5=$md5" >> "$GITHUB_OUTPUT"
+          unzip -l "dist/$zip"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Install by extracting \`${{ steps.package.outputs.zip }}\` into a \`MediaUploader\` folder inside your Jellyfin \`plugins\` directory, then restart Jellyfin.
+
+          | Field | Value |
+          | --- | --- |
+          | Version | \`${{ steps.version.outputs.assembly }}\` |
+          | MD5 checksum (for \`manifest.json\`) | \`${{ steps.package.outputs.md5 }}\` |
+          EOF
+          gh release create "$GITHUB_REF_NAME" "dist/${{ steps.package.outputs.zip }}" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag
