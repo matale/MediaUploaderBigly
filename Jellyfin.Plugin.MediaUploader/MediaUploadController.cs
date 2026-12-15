@@ -1,19 +1,15 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
-using System.Linq;
-using System.Reflection;
 using System.Text;
-using System.Threading; // Required for CancellationToken (used in commented out code)
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
-using Jellyfin.Data.Enums; // Required for BaseItemKind
-using Jellyfin.Plugin.MediaUploader.Configuration; // Required for PluginConfiguration
-using MediaBrowser.Controller.Configuration;
-using MediaBrowser.Controller.Entities; // Required for CollectionFolder
-using MediaBrowser.Controller.Library;
+using Jellyfin.Plugin.MediaUploader.Models;
 using MediaBrowser.Model.IO;
-using MediaBrowser.Model.Querying; // Required for InternalItemsQuery
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -21,184 +17,580 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.MediaUploader
 {
     /// <summary>
-    /// API Controller for handling media uploads.
+    /// API controller for media uploads.
     /// </summary>
+    /// <remarks>
+    /// Two ways to upload:
+    /// <list type="bullet">
+    /// <item>Chunked, resumable (recommended, used by the upload page): create a session, PUT the file in
+    /// sequential raw-byte chunks, then complete it. Works for files of any size and through reverse proxies
+    /// that cap request size.</item>
+    /// <item>Classic multipart POST to <c>Upload</c> with one or more files. Limited to 10 GB per request.</item>
+    /// </list>
+    /// Partial uploads live in a hidden folder inside the upload directory (ignored by Jellyfin library scans)
+    /// and are only moved to their final name once complete. Existing files are never overwritten.
+    /// </remarks>
     [ApiController]
-    [Route("Plugins/MediaUploader")] // Base route for this controller
+    [AllowAnonymous] // Upload actions enforce auth via [UploadAuthorization], which honours the plugin setting.
+    [Route("Plugins/MediaUploader")]
     public class MediaUploadController : ControllerBase
     {
+        /// <summary>
+        /// Largest chunk the server accepts, in bytes.
+        /// </summary>
+        public const long MaxChunkBytes = 64L * 1024 * 1024;
+
+        private const string TempFolderName = ".mediauploader-tmp";
+        private const long LegacyRequestLimit = 10L * 1024 * 1024 * 1024;
+        private static readonly TimeSpan _staleSessionAge = TimeSpan.FromDays(2);
+        private static readonly ConcurrentDictionary<string, SemaphoreSlim> _sessionLocks = new(StringComparer.Ordinal);
+        private static readonly SemaphoreSlim _finalizeLock = new(1, 1);
+
         private readonly ILogger<MediaUploadController> _logger;
-        private readonly IServerConfigurationManager _configurationManager;
         private readonly IFileSystem _fileSystem;
-        private readonly ILibraryManager _libraryManager;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="MediaUploadController"/> class.
         /// </summary>
         /// <param name="logger">The logger instance.</param>
-        /// <param name="configurationManager">The server configuration manager instance.</param>
         /// <param name="fileSystem">The file system abstraction instance.</param>
-        /// <param name="libraryManager">The library manager instance.</param>
-        public MediaUploadController(
-            ILogger<MediaUploadController> logger,
-            IServerConfigurationManager configurationManager,
-            IFileSystem fileSystem,
-            ILibraryManager libraryManager)
+        public MediaUploadController(ILogger<MediaUploadController> logger, IFileSystem fileSystem)
         {
             _logger = logger;
-            _configurationManager = configurationManager;
             _fileSystem = fileSystem;
-            _libraryManager = libraryManager;
         }
 
         /// <summary>
-        /// Handles the file upload POST request.
-        /// Accepts a single file via multipart/form-data with the field name "file".
+        /// Starts a chunked upload session.
         /// </summary>
-        /// <param name="file">The uploaded file.</param>
-        /// <returns>An IActionResult indicating the result of the upload operation.</returns>
-        [HttpPost("Upload")] // Route: /Plugins/MediaUploader/Upload
-        [RequestSizeLimit(10L * 1024 * 1024 * 1024)] // Explicit 10 GB total request limit
-        [RequestFormLimits(MultipartBodyLengthLimit = 10L * 1024 * 1024 * 1024)]
-#pragma warning disable SA1404
-        [SuppressMessage("Reliability", "CA2007:Aufruf von \"ConfigureAwait\" für erwarteten Task erwägen", Justification = "<Pending>")] // Matching high limit for multipart section (workaround)
-#pragma warning restore SA1404
-        public async Task<IActionResult> UploadFile(IFormFile file)
+        /// <param name="request">File name and total size.</param>
+        /// <returns>The new session, including the chunk size to use.</returns>
+        [HttpPost("Upload/Sessions")]
+        [UploadAuthorization]
+        public async Task<ActionResult<UploadStatus>> CreateSession([FromBody] CreateUploadRequest request)
         {
-            _logger.LogInformation("Media Uploader: UploadFile endpoint hit.");
-
-            // --- 1. Get and Validate Configuration ---
-            var configuredPath = Plugin.Instance?.Configuration.UploadPath;
-            if (string.IsNullOrEmpty(configuredPath))
+            if (!TryGetUploadDirectory(out var uploadDir, out var error))
             {
-                _logger.LogError("Media Uploader: Upload path is not configured in plugin settings!");
-                return StatusCode(StatusCodes.Status500InternalServerError, "Upload path is not configured in plugin settings.");
+                return error;
             }
 
-            // Use the configured path as the target directory
-            var targetDirectory = configuredPath;
-            _logger.LogInformation("Media Uploader: Using configured target directory: '{TargetDirectory}'", targetDirectory);
+            if (request is null || request.FileSize <= 0)
+            {
+                return BadRequest("FileName and a positive FileSize are required.");
+            }
+
+            var safeName = SanitizeFileName(request.FileName);
+            if (safeName is null)
+            {
+                return BadRequest("Invalid file name.");
+            }
+
+            var tempDir = Path.Combine(uploadDir, TempFolderName);
+            Directory.CreateDirectory(tempDir);
+            CleanupStaleSessions(tempDir);
+
+            if (!HasFreeSpace(uploadDir, request.FileSize))
+            {
+                return StatusCode(StatusCodes.Status507InsufficientStorage, "Not enough free disk space for this file.");
+            }
+
+            var id = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+            var info = new UploadSessionInfo { FileName = safeName, FileSize = request.FileSize, CreatedUtc = DateTime.UtcNow };
+
+            var infoStream = new FileStream(InfoPath(tempDir, id), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            await using (infoStream.ConfigureAwait(false))
+            {
+                await JsonSerializer.SerializeAsync(infoStream, info).ConfigureAwait(false);
+            }
+
+            await using (new FileStream(PartPath(tempDir, id), FileMode.CreateNew, FileAccess.Write, FileShare.None).ConfigureAwait(false))
+            {
+            }
+
+            _logger.LogInformation("Media Uploader: Started upload {UploadId} for '{FileName}' ({FileSize} bytes)", id, safeName, request.FileSize);
+            return Ok(ToStatus(id, info, 0));
+        }
+
+        /// <summary>
+        /// Gets the state of an upload session, e.g. to resume after a lost connection.
+        /// </summary>
+        /// <param name="uploadId">The session id.</param>
+        /// <returns>The session state.</returns>
+        [HttpGet("Upload/Sessions/{uploadId}")]
+        [UploadAuthorization]
+        public async Task<ActionResult<UploadStatus>> GetSession([FromRoute] Guid uploadId)
+        {
+            var session = await LoadSession(uploadId).ConfigureAwait(false);
+            if (session.Error is not null)
+            {
+                return session.Error;
+            }
+
+            var id = session.Id;
+
+            return Ok(ToStatus(id, session.Info!, new FileInfo(session.PartPath!).Length));
+        }
+
+        /// <summary>
+        /// Appends one chunk (raw request body) to an upload session.
+        /// </summary>
+        /// <param name="uploadId">The session id.</param>
+        /// <param name="offset">Byte offset of this chunk; must equal the number of bytes already received.</param>
+        /// <returns>The updated session state. 409 with the current state if the offset does not match.</returns>
+        [HttpPut("Upload/Sessions/{uploadId}")]
+        [UploadAuthorization]
+        [RequestSizeLimit(MaxChunkBytes + (1024 * 1024))]
+        public async Task<ActionResult<UploadStatus>> UploadChunk([FromRoute] Guid uploadId, [FromQuery] long offset)
+        {
+            var session = await LoadSession(uploadId).ConfigureAwait(false);
+            if (session.Error is not null)
+            {
+                return session.Error;
+            }
+
+            var id = session.Id;
+
+            var info = session.Info!;
+            var partPath = session.PartPath!;
+            var length = Request.ContentLength;
+            if (length is null)
+            {
+                return StatusCode(StatusCodes.Status411LengthRequired, "Content-Length header is required.");
+            }
+
+            if (length > MaxChunkBytes)
+            {
+                return StatusCode(StatusCodes.Status413PayloadTooLarge, $"Chunks may be at most {MaxChunkBytes} bytes.");
+            }
+
+            var gate = _sessionLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            if (!await gate.WaitAsync(TimeSpan.FromSeconds(30), HttpContext.RequestAborted).ConfigureAwait(false))
+            {
+                return Conflict("Another chunk for this upload is still being written.");
+            }
 
             try
             {
-                // --- 2. Validate Input File ---
-                if (file == null || file.Length == 0)
+                if (!System.IO.File.Exists(partPath))
                 {
-                    _logger.LogWarning("Media Uploader: No file uploaded or file is empty.");
-                    return BadRequest("No file uploaded or file is empty.");
+                    return NotFound("Upload session not found.");
                 }
 
-                _logger.LogInformation("Media Uploader: Received file '{FileName}' ({Length} bytes), type: '{ContentType}'", file.FileName, file.Length, file.ContentType);
-
-                // --- 3. Prepare and Validate Target Path ---
-                var originalFileName = Path.GetFileName(file.FileName); // Extract filename only
-                var safeFileName = _fileSystem.GetValidFilename(originalFileName); // Sanitize filename
-                var fullTargetPath = Path.Combine(targetDirectory, safeFileName);
-                var fullTargetDirectory = Path.GetFullPath(targetDirectory);
-
-                // Security Check: Ensure the resolved path is within the configured directory
-                if (!Path.GetFullPath(fullTargetPath).StartsWith(fullTargetDirectory, StringComparison.OrdinalIgnoreCase))
+                var received = new FileInfo(partPath).Length;
+                if (offset != received)
                 {
-                    _logger.LogError(
-                        "Media Uploader: Invalid target path generated. Attempted Path: '{AttemptedPath}', Resolved Path: '{ResolvedPath}', Allowed Directory: '{AllowedDirectory}'",
-                        fullTargetPath, // Log the potentially malicious path
-                        Path.GetFullPath(fullTargetPath), // Log the resolved path
-                        fullTargetDirectory);
-                    return StatusCode(StatusCodes.Status500InternalServerError, "Invalid target path.");
+                    // Lets the client resynchronise, e.g. after a retry of a chunk that actually arrived.
+                    return Conflict(ToStatus(id, info, received));
                 }
 
-                // --- 4. Save the File ---
-                _logger.LogInformation("Media Uploader: Attempting to save file '{SafeFileName}' to '{FullTargetPath}'", safeFileName, fullTargetPath);
-                try
+                if (offset + length > info.FileSize)
                 {
-                    // Use async stream operations
-                    await using (var fileStream = new FileStream(fullTargetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    return BadRequest("Chunk extends past the declared file size.");
+                }
+
+                var fs = new FileStream(partPath, FileMode.Open, FileAccess.Write, FileShare.None, 1024 * 1024, useAsync: true);
+                await using (fs.ConfigureAwait(false))
+                {
+                    fs.Seek(offset, SeekOrigin.Begin);
+                    try
                     {
-                        // Copy the uploaded file's stream to the file stream asynchronously
-                        await file.CopyToAsync(fileStream);
+                        await Request.Body.CopyToAsync(fs, 1024 * 1024, HttpContext.RequestAborted).ConfigureAwait(false);
+                        await fs.FlushAsync(HttpContext.RequestAborted).ConfigureAwait(false);
                     }
-                }
-                catch (Exception ex)
-                {
-                    // Log specific file saving errors
-                    _logger.LogError(ex, "Media Uploader: Error saving file '{SafeFileName}' to '{FullTargetPath}'", safeFileName, fullTargetPath);
-                    // Re-throw to be caught by the outer catch block, or return a specific error
-                    return StatusCode(StatusCodes.Status500InternalServerError, $"Error saving file: {ex.Message}");
-                }
+                    catch (Exception ex) when (ex is IOException or OperationCanceledException)
+                    {
+                        // Drop the partial chunk so the client can resend it from the same offset.
+                        fs.SetLength(offset);
+                        _logger.LogWarning("Media Uploader: Chunk at offset {Offset} for {UploadId} was interrupted: {Message}", offset, id, ex.Message);
+                        return BadRequest("Chunk transfer was interrupted; resend it.");
+                    }
 
-                _logger.LogInformation("Media Uploader: File '{SafeFileName}' successfully saved to '{FullTargetPath}'.", safeFileName, fullTargetPath);
+                    if (fs.Length != offset + length)
+                    {
+                        fs.SetLength(offset);
+                        return BadRequest("Chunk body did not match Content-Length; resend it.");
+                    }
 
-                // --- Optional: Trigger Library Scan ---
-                // Requires ILibraryManager injection in constructor (already done)
-                // Consider making this configurable
-                /*
-                try
-                {
-                    _logger.LogInformation("Media Uploader: Requesting library validation for path: {TargetDirectory}", targetDirectory);
-                    // ValidateLibraryPath might trigger scans if the path is part of a library
-                    _libraryManager.ValidateLibraryPath(targetDirectory); // Removed CancellationToken for simplicity, add if needed
-                    _logger.LogInformation("Media Uploader: Library validation requested.");
+                    return Ok(ToStatus(id, info, fs.Length));
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Media Uploader: Error requesting library validation for path {TargetDirectory}", targetDirectory);
-                    // Don't fail the whole upload if scan trigger fails
-                }
-                */
-
-                // --- 5. Return Success Response ---
-                return Ok($"File {safeFileName} uploaded successfully.");
             }
-            catch (IOException ioEx) // Handle specific IO errors during file operations
+            finally
             {
-                _logger.LogError(ioEx, "Media Uploader: IO Error during upload process: {ErrorMessage}", ioEx.Message);
-                return StatusCode(StatusCodes.Status500InternalServerError, $"IO Error: {ioEx.Message}");
-            }
-            catch (UnauthorizedAccessException authEx) // Handle permission errors
-            {
-                _logger.LogError(authEx, "Media Uploader: Permission denied during upload process: {ErrorMessage}", authEx.Message);
-                return StatusCode(StatusCodes.Status403Forbidden, $"Permission denied: {authEx.Message}");
-            }
-            catch (Exception ex) // Catch-all for other unexpected errors
-            {
-                _logger.LogError(ex, "Media Uploader: Unexpected error processing file upload: {ErrorMessage}", ex.Message);
-                return StatusCode(StatusCodes.Status500InternalServerError, $"Unexpected error uploading file: {ex.Message}");
+                gate.Release();
             }
         }
 
         /// <summary>
-        /// Serves the static HTML page for direct uploads.
+        /// Finishes an upload session: moves the file into the upload directory under a unique name.
         /// </summary>
-        /// <returns>An HTML page as ContentResult.</returns>
-        [HttpGet("Page")] // Route: /Plugins/MediaUploader/Page
+        /// <param name="uploadId">The session id.</param>
+        /// <returns>The final state; <see cref="UploadStatus.SavedAs"/> holds the saved file name.</returns>
+        [HttpPost("Upload/Sessions/{uploadId}/Complete")]
+        [UploadAuthorization]
+        public async Task<ActionResult<UploadStatus>> CompleteSession([FromRoute] Guid uploadId)
+        {
+            var session = await LoadSession(uploadId).ConfigureAwait(false);
+            if (session.Error is not null)
+            {
+                return session.Error;
+            }
+
+            var id = session.Id;
+
+            var info = session.Info!;
+            var gate = _sessionLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+            try
+            {
+                if (!System.IO.File.Exists(session.PartPath!))
+                {
+                    return NotFound("Upload session not found.");
+                }
+
+                var received = new FileInfo(session.PartPath!).Length;
+                if (received != info.FileSize)
+                {
+                    return Conflict(ToStatus(id, info, received));
+                }
+
+                var finalPath = await MoveToUploadDirectory(session.PartPath!, session.UploadDir!, info.FileName).ConfigureAwait(false);
+                System.IO.File.Delete(InfoPath(session.TempDir!, id));
+                _logger.LogInformation("Media Uploader: Upload {UploadId} saved to '{FinalPath}'", id, finalPath);
+
+                var status = ToStatus(id, info, received);
+                status.SavedAs = Path.GetFileName(finalPath);
+                return Ok(status);
+            }
+            finally
+            {
+                gate.Release();
+                _sessionLocks.TryRemove(id, out _);
+            }
+        }
+
+        /// <summary>
+        /// Cancels an upload session and deletes its partial data.
+        /// </summary>
+        /// <param name="uploadId">The session id.</param>
+        /// <returns>204 when deleted.</returns>
+        [HttpDelete("Upload/Sessions/{uploadId}")]
+        [UploadAuthorization]
+        public async Task<IActionResult> CancelSession([FromRoute] Guid uploadId)
+        {
+            var session = await LoadSession(uploadId).ConfigureAwait(false);
+            if (session.Error is not null)
+            {
+                return session.Error;
+            }
+
+            var id = session.Id;
+
+            var gate = _sessionLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+            try
+            {
+                System.IO.File.Delete(session.PartPath!);
+                System.IO.File.Delete(InfoPath(session.TempDir!, id));
+            }
+            finally
+            {
+                gate.Release();
+                _sessionLocks.TryRemove(id, out _);
+            }
+
+            _logger.LogInformation("Media Uploader: Upload {UploadId} cancelled", id);
+            return NoContent();
+        }
+
+        /// <summary>
+        /// Classic upload: one or more files in a single multipart/form-data request (any field name).
+        /// Limited to 10 GB per request; use the session endpoints for larger files.
+        /// </summary>
+        /// <returns>A message listing the saved file names.</returns>
+        [HttpPost("Upload")]
+        [UploadAuthorization]
+        [RequestSizeLimit(LegacyRequestLimit)]
+        [RequestFormLimits(MultipartBodyLengthLimit = LegacyRequestLimit)]
+        public async Task<IActionResult> UploadFile()
+        {
+            if (!TryGetUploadDirectory(out var uploadDir, out var error))
+            {
+                return error;
+            }
+
+            if (!Request.HasFormContentType)
+            {
+                return BadRequest("Expected multipart/form-data.");
+            }
+
+            var form = await Request.ReadFormAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+            if (form.Files.Count == 0)
+            {
+                return BadRequest("No file uploaded.");
+            }
+
+            var tempDir = Path.Combine(uploadDir, TempFolderName);
+            Directory.CreateDirectory(tempDir);
+            var saved = new List<string>();
+
+            foreach (var file in form.Files)
+            {
+                var safeName = SanitizeFileName(file.FileName);
+                if (safeName is null || file.Length == 0)
+                {
+                    return BadRequest($"Invalid or empty file: '{file.FileName}'. Saved so far: {string.Join(", ", saved)}");
+                }
+
+                var partPath = PartPath(tempDir, Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture));
+                try
+                {
+                    var fs = new FileStream(partPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024, useAsync: true);
+                    await using (fs.ConfigureAwait(false))
+                    {
+                        await file.CopyToAsync(fs, HttpContext.RequestAborted).ConfigureAwait(false);
+                    }
+
+                    var finalPath = await MoveToUploadDirectory(partPath, uploadDir, safeName).ConfigureAwait(false);
+                    saved.Add(Path.GetFileName(finalPath));
+                    _logger.LogInformation("Media Uploader: Saved '{FinalPath}' ({Length} bytes)", finalPath, file.Length);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+                {
+                    TryDelete(partPath);
+                    _logger.LogError(ex, "Media Uploader: Error saving '{FileName}'", safeName);
+                    return StatusCode(StatusCodes.Status500InternalServerError, $"Error saving '{safeName}': {ex.Message}. Saved so far: {string.Join(", ", saved)}");
+                }
+            }
+
+            return Ok(saved.Count == 1
+                ? $"File {saved[0]} uploaded successfully."
+                : $"{saved.Count} files uploaded successfully: {string.Join(", ", saved)}");
+        }
+
+        /// <summary>
+        /// Public settings the upload page needs before the user enters a key.
+        /// </summary>
+        /// <returns>Whether a key is required, and the chunk size.</returns>
+        [HttpGet("Upload/Settings")]
+        public ActionResult<UploadSettings> GetSettings() => Ok(new UploadSettings
+        {
+            RequireAuthentication = Plugin.Instance?.Configuration.RequireAuthentication ?? true,
+            ChunkSize = GetChunkSize(),
+        });
+
+        /// <summary>
+        /// Serves the standalone upload page.
+        /// </summary>
+        /// <returns>The HTML page.</returns>
+        [HttpGet("Page")]
         [Produces("text/html")]
         public IActionResult GetUploadPage()
         {
-            _logger.LogInformation("Media Uploader: Serving static upload page request.");
+            const string ResourceName = "Jellyfin.Plugin.MediaUploader.Web.uploadPage.html";
+            using var stream = typeof(MediaUploadController).Assembly.GetManifestResourceStream(ResourceName);
+            if (stream is null)
+            {
+                _logger.LogError("Media Uploader: Could not find embedded resource {ResourceName}", ResourceName);
+                return NotFound($"Resource not found: {ResourceName}");
+            }
+
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            return Content(reader.ReadToEnd(), "text/html", Encoding.UTF8);
+        }
+
+        private static long GetChunkSize()
+        {
+            var mb = Plugin.Instance?.Configuration.ChunkSizeMb ?? 16;
+            return Math.Clamp(mb, 1, (int)(MaxChunkBytes / (1024 * 1024))) * 1024L * 1024L;
+        }
+
+        private static UploadStatus ToStatus(string id, UploadSessionInfo info, long received) => new()
+        {
+            UploadId = id,
+            FileName = info.FileName,
+            FileSize = info.FileSize,
+            Received = received,
+            ChunkSize = GetChunkSize(),
+        };
+
+        private static string InfoPath(string tempDir, string id) => Path.Combine(tempDir, id + ".json");
+
+        private static string PartPath(string tempDir, string id) => Path.Combine(tempDir, id + ".part");
+
+        private static void TryDelete(string path)
+        {
             try
             {
-                var assembly = typeof(MediaUploadController).Assembly;
-                // Ensure this resource name exactly matches Namespace.Folder.FileName.ext
-                var resourceName = "Jellyfin.Plugin.MediaUploader.Web.uploadPage.html";
-
-                using var stream = assembly.GetManifestResourceStream(resourceName);
-
-                if (stream == null)
-                {
-                    _logger.LogError("Media Uploader: Could not find embedded resource: {ResourceName}. Check file exists, path/namespace, and Build Action='Embedded resource'.", resourceName);
-                    return NotFound($"Resource not found: {resourceName}");
-                }
-
-                using var reader = new StreamReader(stream, Encoding.UTF8);
-                var htmlContent = reader.ReadToEnd();
-
-                return Content(htmlContent, "text/html", Encoding.UTF8);
+                System.IO.File.Delete(path);
             }
-            catch (Exception ex)
+            catch (IOException)
             {
-                 _logger.LogError(ex, "Media Uploader: Error serving static upload page");
-                 return StatusCode(StatusCodes.Status500InternalServerError, "Error serving upload page");
             }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        private static bool HasFreeSpace(string directory, long bytes)
+        {
+            try
+            {
+                var full = Path.GetFullPath(directory);
+
+                // On Unix DriveInfo accepts any path (statvfs); on Windows it needs the drive root.
+                var drive = new DriveInfo(OperatingSystem.IsWindows() ? Path.GetPathRoot(full)! : full);
+                return drive.AvailableFreeSpace >= bytes;
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+            {
+                // Network shares etc.: can't tell, so don't block the upload.
+                return true;
+            }
+        }
+
+        private bool TryGetUploadDirectory(out string uploadDir, out ActionResult error)
+        {
+            uploadDir = string.Empty;
+            error = null!;
+            var configured = Plugin.Instance?.Configuration.UploadPath;
+            if (string.IsNullOrWhiteSpace(configured))
+            {
+                _logger.LogError("Media Uploader: Upload path is not configured in plugin settings!");
+                error = StatusCode(StatusCodes.Status500InternalServerError, "Upload path is not configured in plugin settings.");
+                return false;
+            }
+
+            uploadDir = Path.GetFullPath(configured);
+            if (!Directory.Exists(uploadDir))
+            {
+                _logger.LogError("Media Uploader: Upload directory '{UploadDir}' does not exist", uploadDir);
+                error = StatusCode(StatusCodes.Status500InternalServerError, "Upload directory does not exist on the server.");
+                return false;
+            }
+
+            return true;
+        }
+
+        private string? SanitizeFileName(string? fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return null;
+            }
+
+            // Strip any client-side path (both separator styles), invalid characters and leading dots
+            // (dot-files are hidden from Jellyfin and could clash with the temp folder).
+            var name = fileName.Replace('\\', '/');
+            name = name[(name.LastIndexOf('/') + 1)..];
+            name = _fileSystem.GetValidFilename(name).Trim().TrimStart('.');
+            return name.Length == 0 ? null : name;
+        }
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "File names are sanitized and every target is checked to resolve inside the upload directory.")]
+        private async Task<string> MoveToUploadDirectory(string partPath, string uploadDir, string fileName)
+        {
+            var baseName = Path.GetFileNameWithoutExtension(fileName);
+            var extension = Path.GetExtension(fileName);
+            var prefix = uploadDir.EndsWith(Path.DirectorySeparatorChar) ? uploadDir : uploadDir + Path.DirectorySeparatorChar;
+
+            await _finalizeLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                for (var i = 0; ; i++)
+                {
+                    var candidate = i == 0 ? fileName : string.Create(CultureInfo.InvariantCulture, $"{baseName} ({i}){extension}");
+                    var target = Path.GetFullPath(Path.Combine(uploadDir, candidate));
+                    if (!target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new IOException("Resolved target path is outside the upload directory.");
+                    }
+
+                    if (System.IO.File.Exists(target) || Directory.Exists(target))
+                    {
+                        continue;
+                    }
+
+                    System.IO.File.Move(partPath, target, overwrite: false);
+                    return target;
+                }
+            }
+            finally
+            {
+                _finalizeLock.Release();
+            }
+        }
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "The id is a parsed Guid formatted as 32 hex digits.")]
+        private async Task<SessionLookup> LoadSession(Guid uploadGuid)
+        {
+            if (!TryGetUploadDirectory(out var uploadDir, out var error))
+            {
+                return new SessionLookup { Error = error };
+            }
+
+            // Re-format the parsed id so only hex digits ever reach a file path.
+            var uploadId = uploadGuid.ToString("N", CultureInfo.InvariantCulture);
+            var tempDir = Path.Combine(uploadDir, TempFolderName);
+            var infoPath = InfoPath(tempDir, uploadId);
+            var partPath = PartPath(tempDir, uploadId);
+            if (!System.IO.File.Exists(infoPath) || !System.IO.File.Exists(partPath))
+            {
+                return new SessionLookup { Error = NotFound("Upload session not found (it may have expired or been completed).") };
+            }
+
+            UploadSessionInfo? info;
+            var stream = new FileStream(infoPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            await using (stream.ConfigureAwait(false))
+            {
+                info = await JsonSerializer.DeserializeAsync<UploadSessionInfo>(stream).ConfigureAwait(false);
+            }
+
+            if (info is null || SanitizeFileName(info.FileName) != info.FileName)
+            {
+                return new SessionLookup { Error = StatusCode(StatusCodes.Status500InternalServerError, "Upload session metadata is corrupt.") };
+            }
+
+            return new SessionLookup { Id = uploadId, Info = info, UploadDir = uploadDir, TempDir = tempDir, PartPath = partPath };
+        }
+
+        private void CleanupStaleSessions(string tempDir)
+        {
+            // A session is stale when its data file has not grown for a while; its .json is removed with it.
+            var cutoff = DateTime.UtcNow - _staleSessionAge;
+            foreach (var path in Directory.EnumerateFiles(tempDir))
+            {
+                try
+                {
+                    var partPath = Path.ChangeExtension(path, ".part");
+                    var lastActivity = System.IO.File.Exists(partPath)
+                        ? System.IO.File.GetLastWriteTimeUtc(partPath)
+                        : System.IO.File.GetLastWriteTimeUtc(path);
+                    if (lastActivity < cutoff)
+                    {
+                        System.IO.File.Delete(path);
+                        _logger.LogInformation("Media Uploader: Removed stale partial upload file '{Path}'", path);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning("Media Uploader: Could not remove stale file '{Path}': {Message}", path, ex.Message);
+                }
+            }
+        }
+
+        private sealed class SessionLookup
+        {
+            public ActionResult? Error { get; init; }
+
+            public string Id { get; init; } = string.Empty;
+
+            public UploadSessionInfo? Info { get; init; }
+
+            public string? UploadDir { get; init; }
+
+            public string? TempDir { get; init; }
+
+            public string? PartPath { get; init; }
         }
     }
 }

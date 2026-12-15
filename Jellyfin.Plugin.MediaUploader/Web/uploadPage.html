@@ -5,230 +5,433 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Media Uploader</title>
     <style>
-        /* Einfaches Styling für bessere Lesbarkeit */
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
             padding: 20px;
-            max-width: 700px;
+            max-width: 760px;
             margin: 40px auto;
             background-color: #f8f9fa;
             color: #343a40;
-            border: 1px solid #dee2e6;
-            border-radius: 8px;
         }
-        .container { background-color: #ffffff; padding: 30px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.05); }
-        h1 { text-align: center; color: #007bff; margin-bottom: 30px; }
+        .container { background-color: #ffffff; padding: 30px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.05); border: 1px solid #dee2e6; }
+        h1 { text-align: center; color: #007bff; margin: 0 0 20px; }
         label { display: block; margin-top: 15px; margin-bottom: 5px; font-weight: 600; }
-        input[type="text"], input[type="password"], input[type="file"] {
-            width: calc(100% - 24px); /* Platz für Padding/Border */
-            padding: 10px;
-            margin-bottom: 10px;
-            border: 1px solid #ced4da;
-            border-radius: 4px;
-            font-size: 1rem;
+        input[type="password"] {
+            width: 100%; box-sizing: border-box; padding: 10px; margin-bottom: 10px;
+            border: 1px solid #ced4da; border-radius: 4px; font-size: 1rem;
         }
-        /* Checkbox Styling */
-        .checkbox-container { display: flex; align-items: center; margin-top: 10px; margin-bottom: 10px; }
-        .checkbox-container input[type="checkbox"] { margin-right: 8px; width: auto; }
+        .checkbox-container { display: flex; align-items: center; margin: 10px 0; }
+        .checkbox-container input { margin-right: 8px; }
         .checkbox-container label { margin: 0; font-weight: normal; }
+        .warning { font-size: 0.85em; color: #dc3545; margin-top: 5px; display: block; }
+        .hint { font-size: 0.85em; color: #6c757d; margin-top: 5px; display: block; }
+        [hidden] { display: none !important; }
 
+        #dropZone {
+            margin-top: 15px; padding: 28px 16px; text-align: center; cursor: pointer;
+            border: 2px dashed #adb5bd; border-radius: 8px; color: #6c757d; transition: background-color .15s, border-color .15s;
+        }
+        #dropZone.dragover { background-color: #e7f1ff; border-color: #007bff; color: #007bff; }
+        #dropZone strong { color: #007bff; }
+        #fileInput { display: none; }
+
+        #queue { list-style: none; padding: 0; margin: 15px 0 0; }
+        #queue li { border: 1px solid #e9ecef; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; }
+        .row { display: flex; align-items: center; gap: 10px; }
+        .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+        .size, .state { font-size: 0.85em; color: #6c757d; white-space: nowrap; }
+        .state.done { color: #155724; }
+        .state.error { color: #721c24; }
+        .remove { background: none; border: none; color: #6c757d; cursor: pointer; font-size: 1.1em; padding: 0 4px; width: auto; margin: 0; }
+        .remove:hover { color: #dc3545; background: none; }
+        .bar { height: 6px; background: #e9ecef; border-radius: 3px; margin-top: 8px; overflow: hidden; }
+        .bar > div { height: 100%; width: 0; background: #007bff; transition: width .2s linear; }
+        li.done .bar > div { background: #28a745; }
+        li.error .bar > div { background: #dc3545; }
+
+        #overall { margin-top: 15px; font-size: 0.9em; color: #495057; display: none; }
+
+        .buttons { display: flex; gap: 10px; margin-top: 20px; }
         button {
-            display: block;
-            width: 100%;
-            padding: 12px 20px;
-            background-color: #28a745;
-            color: white;
-            border: none;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 16px;
-            font-weight: bold;
-            margin-top: 25px;
-            transition: background-color 0.2s ease;
+            flex: 1; padding: 12px 20px; color: white; border: none; border-radius: 4px; cursor: pointer;
+            font-size: 16px; font-weight: bold; transition: background-color 0.2s ease;
         }
-        button:hover { background-color: #218838; }
-        button:disabled { background-color: #6c757d; cursor: not-allowed; }
-        /* Fortschrittsbalken */
-        #progressContainer { margin-top: 15px; display: none; /* Standardmäßig versteckt */ }
-        progress { width: 100%; height: 25px; border-radius: 4px; }
-        progress::-webkit-progress-bar { background-color: #e9ecef; border-radius: 4px; }
-        progress::-webkit-progress-value { background-color: #007bff; border-radius: 4px; transition: width 0.1s linear; }
-        progress::-moz-progress-bar { background-color: #007bff; border-radius: 4px; transition: width 0.1s linear; }
-        #progressText { text-align: center; font-size: 0.9em; margin-top: 5px; }
+        #uploadButton { background-color: #28a745; }
+        #uploadButton:hover { background-color: #218838; }
+        #cancelButton { background-color: #dc3545; display: none; }
+        #cancelButton:hover { background-color: #c82333; }
+        button:disabled { background-color: #6c757d !important; cursor: not-allowed; }
 
-        #status {
-            margin-top: 20px;
-            padding: 12px;
-            border-radius: 4px;
-            font-weight: bold;
-            text-align: center;
-            border: 1px solid transparent;
-            display: none; /* Standardmäßig ausgeblendet */
-        }
-        .status-success { background-color: #d4edda; color: #155724; border-color: #c3e6cb; display: block; }
-        .status-error { background-color: #f8d7da; color: #721c24; border-color: #f5c6cb; display: block; }
-        .status-info { background-color: #d1ecf1; color: #0c5460; border-color: #bee5eb; display: block; }
-        .warning { font-size: 0.85em; color: #dc3545; margin-top: 5px; display: block; font-weight: normal; }
-        .hint { font-size: 0.85em; color: #6c757d; margin-top: 5px; display: block; font-weight: normal;}
+        #status { margin-top: 20px; padding: 12px; border-radius: 4px; font-weight: bold; text-align: center; border: 1px solid transparent; display: none; }
+        .status-success { background-color: #d4edda; color: #155724; border-color: #c3e6cb; display: block !important; }
+        .status-error { background-color: #f8d7da; color: #721c24; border-color: #f5c6cb; display: block !important; }
+        .status-info { background-color: #d1ecf1; color: #0c5460; border-color: #bee5eb; display: block !important; }
     </style>
 </head>
 <body>
 <div class="container">
     <h1>Media Uploader</h1>
-    <p class="hint">Upload media files directly to your Jellyfin server.</p>
+    <p class="hint">Upload media files directly to your Jellyfin server. Large files are sent in chunks and can be resumed if the connection drops.</p>
 
-    <div>
-        <label for="apiKey">Jellyfin API Key:</label>
-        <input type="password" id="apiKey" placeholder="Enter your personal API Key here">
+    <div id="apiKeySection">
+        <label for="apiKey">Jellyfin API Key<span id="apiKeyOptional" hidden> (optional)</span>:</label>
+        <input type="password" id="apiKey" placeholder="Enter your API Key here" autocomplete="off">
         <div class="checkbox-container">
             <input type="checkbox" id="saveApiKeyCheckbox">
             <label for="saveApiKeyCheckbox">Save API Key in browser (less secure)</label>
         </div>
-        <span class="hint">You can create an API Key in your Jellyfin profile under Settings -> API Keys -> '+'.</span>
-        <span class="warning">Warning: Saving the API Key in browser storage (LocalStorage) is only recommended for trusted environments/private computers!</span>
+        <span class="hint" id="apiKeyOptionalHint" hidden>This server accepts uploads without a key.</span>
+        <span class="warning">Saving the API Key in browser storage (LocalStorage) is only recommended on trusted, private computers.</span>
     </div>
 
-    <div>
-        <label for="fileInput">Select file:</label>
-        <input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.mp4,.avi,.mov,.wmv,.ts,.webm,.flac,.mp3,.wav,.aac,.ogg">
+    <div id="dropZone" tabindex="0" role="button" aria-label="Choose files to upload">
+        Drag &amp; drop files here, or <strong>click to choose</strong>
+        <span class="hint">You can select several files at once.</span>
+    </div>
+    <input type="file" id="fileInput" multiple>
+
+    <ul id="queue"></ul>
+    <div id="overall"></div>
+
+    <div class="buttons">
+        <button id="uploadButton">Start Upload</button>
+        <button id="cancelButton">Pause</button>
     </div>
 
-    <div id="progressContainer">
-        <progress id="progressBar" value="0" max="100"></progress>
-        <div id="progressText">0%</div>
-    </div>
-
-    <button id="uploadButton">Start Upload</button>
-
-    <div id="status"></div> </div>
+    <div id="status"></div>
+</div>
 
 <script>
-    // Elemente referenzieren
-    const apiKeyInput = document.getElementById('apiKey');
-    const fileInput = document.getElementById('fileInput');
-    const uploadButton = document.getElementById('uploadButton');
-    const statusDiv = document.getElementById('status');
-    const saveApiKeyCheckbox = document.getElementById('saveApiKeyCheckbox');
-    const progressContainer = document.getElementById('progressContainer');
-    const progressBar = document.getElementById('progressBar');
-    const progressText = document.getElementById('progressText');
+(() => {
+    'use strict';
 
-    const LS_API_KEY = 'mediaUploaderPluginApiKey'; // Eindeutiger Schlüssel für LocalStorage
+    const API = '/Plugins/MediaUploader/Upload/Sessions';
+    const LS_API_KEY = 'mediaUploaderPluginApiKey';
+    const LS_RESUME = 'mediaUploaderPluginResume';
+    const MAX_RETRIES = 6;
 
-    // --- Hilfsfunktion für Statusanzeige ---
+    const $ = (id) => document.getElementById(id);
+    const apiKeyInput = $('apiKey');
+    const saveApiKeyCheckbox = $('saveApiKeyCheckbox');
+    const dropZone = $('dropZone');
+    const fileInput = $('fileInput');
+    const queueEl = $('queue');
+    const overallEl = $('overall');
+    const uploadButton = $('uploadButton');
+    const cancelButton = $('cancelButton');
+    const statusDiv = $('status');
+
+    /** @type {{file: File, el: HTMLElement, state: string, sent: number, savedAs?: string, error?: string}[]} */
+    let queue = [];
+    let running = false;
+    let abortController = null;
+
+    // ---------- helpers ----------
     function showStatus(message, type = 'info') {
         statusDiv.textContent = message;
         statusDiv.className = `status-${type}`;
     }
 
-    // --- API Key Laden/Setzen ---
-    function loadApiKey() {
-        const savedKey = localStorage.getItem(LS_API_KEY);
-        if (savedKey) {
-            apiKeyInput.value = savedKey;
-            saveApiKeyCheckbox.checked = true;
-        } else {
-            saveApiKeyCheckbox.checked = false;
-        }
+    function formatBytes(bytes) {
+        if (!bytes) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+        return `${(bytes / Math.pow(1024, i)).toFixed(i ? 1 : 0)} ${units[i]}`;
     }
 
-    function handleApiKeySave(apiKey) {
-        if (saveApiKeyCheckbox.checked) {
-            localStorage.setItem(LS_API_KEY, apiKey);
-        } else {
-            localStorage.removeItem(LS_API_KEY);
-        }
+    // Jellyfin may serialise responses in PascalCase or camelCase.
+    function pick(obj, key) {
+        if (!obj) return undefined;
+        if (key in obj) return obj[key];
+        const alt = key[0].toUpperCase() + key.slice(1);
+        return obj[alt];
     }
 
-    // API Key beim Laden der Seite holen
-    loadApiKey();
-
-    // --- Upload Button Klick-Event ---
-    uploadButton.addEventListener('click', () => {
-        const apiKey = apiKeyInput.value.trim();
-        const files = fileInput.files;
-
-        // --- Eingabevalidierung ---
-        if (!apiKey) {
-            // Englischer Text für Fehlermeldung
-            showStatus('Error: Please enter an API Key.', 'error');
-            apiKeyInput.focus();
-            return;
-        }
-        if (files.length === 0) {
-            // Englischer Text für Fehlermeldung
-            showStatus('Error: Please select a file.', 'error');
-            fileInput.focus();
-            return;
-        }
-
-        handleApiKeySave(apiKey); // API Key speichern/löschen
-
-        const file = files[0];
-        const formData = new FormData();
-        formData.append('file', file);
-
-        // --- UI Feedback & XMLHttpRequest ---
-        // Englischer Text für Statusmeldung
-        showStatus(`Uploading "${file.name}"...`, 'info');
-        statusDiv.style.display = 'block';
-        progressContainer.style.display = 'block';
-        progressBar.value = 0;
-        progressText.textContent = '0%';
-        uploadButton.disabled = true;
-
-        const xhr = new XMLHttpRequest();
-        const uploadUrl = '/Plugins/MediaUploader/Upload';
-
-        xhr.upload.addEventListener('progress', (event) => {
-            if (event.lengthComputable) {
-                const percentComplete = Math.round((event.loaded / event.total) * 100);
-                progressBar.value = percentComplete;
-                progressText.textContent = percentComplete + '%';
-            }
-        });
-
-        xhr.addEventListener('load', () => {
-            progressContainer.style.display = 'none';
-            uploadButton.disabled = false;
-            fileInput.value = '';
-
-            if (xhr.status >= 200 && xhr.status < 300) {
-                // Englischer Text für Erfolgsmeldung
-                showStatus(`Success: ${xhr.responseText}`, 'success');
-            } else {
-                let errorMessage = `Error ${xhr.status} (${xhr.statusText || 'Unknown Status'})`;
-                if (xhr.responseText) {
-                    try {
-                        const errorJson = JSON.parse(xhr.responseText);
-                        if (errorJson.errors && errorJson.errors[""] && errorJson.errors[""].length > 0) {
-                            errorMessage += `: ${errorJson.errors[""][0]}`;
-                        } else if (errorJson.title) {
-                            errorMessage += `: ${errorJson.title}`;
-                        } else {
-                            errorMessage += `: ${xhr.responseText}`;
-                        }
-                    } catch (e) {
-                        errorMessage += `: ${xhr.responseText}`;
-                    }
-                }
-                showStatus(errorMessage, 'error');
-            }
-        });
-
-        xhr.addEventListener('error', () => {
-            progressContainer.style.display = 'none';
-            uploadButton.disabled = false;
-            fileInput.value = '';
-            console.error('Upload XHR Network Error');
-            // Englischer Text für Fehlermeldung
-            showStatus('Network error or server unreachable.', 'error');
-        });
-
-        xhr.open('POST', uploadUrl, true);
-        xhr.setRequestHeader('X-Emby-Token', apiKey);
-        xhr.send(formData);
+    const sleep = (ms, signal) => new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, ms);
+        signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
     });
+
+    class HttpError extends Error {
+        constructor(status, body) {
+            super(describeError(status, body));
+            this.status = status;
+            this.body = body;
+        }
+        get retryable() { return this.status === 0 || this.status === 408 || this.status === 429 || this.status >= 500 && this.status !== 507; }
+    }
+
+    function describeError(status, body) {
+        if (status === 0) return 'Network error or server unreachable';
+        if (status === 401) return apiKeyInput.value.trim() ? 'Unauthorized: check your API Key' : 'Unauthorized: this server requires an API Key';
+        if (status === 403) return 'Forbidden: this API Key may not upload';
+        if (status === 413) return 'Chunk rejected as too large (check reverse proxy body size limit, or lower the chunk size in plugin settings)';
+        let text = '';
+        if (body) {
+            try {
+                const json = JSON.parse(body);
+                text = typeof json === 'string' ? json : (json.title || json.detail || body);
+            } catch { text = body; }
+        }
+        return `Error ${status}${text ? ': ' + text : ''}`;
+    }
+
+    /** XHR wrapper: fetch() has no upload progress events. */
+    function request(method, url, { body, onProgress, signal, json } = {}) {
+        return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open(method, url, true);
+            // Modern header; the legacy X-Emby-Token header is disabled by default on newer Jellyfin versions.
+            const key = apiKeyInput.value.trim();
+            if (key) xhr.setRequestHeader('Authorization', `MediaBrowser Token="${key}"`);
+            if (json !== undefined) {
+                xhr.setRequestHeader('Content-Type', 'application/json');
+                body = JSON.stringify(json);
+            } else if (body) {
+                xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            }
+            if (onProgress) xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded);
+            xhr.onload = () => {
+                let data = null;
+                try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { /* plain text */ }
+                if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+                else { const err = new HttpError(xhr.status, xhr.responseText); err.data = data; reject(err); }
+            };
+            xhr.onerror = () => reject(new HttpError(0, ''));
+            xhr.ontimeout = () => reject(new HttpError(0, ''));
+            if (signal) {
+                if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+                signal.addEventListener('abort', () => { xhr.abort(); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+            }
+            xhr.send(body ?? null);
+        });
+    }
+
+    // ---------- resume bookkeeping (survives page reloads) ----------
+    const fileKey = (f) => `${f.name}|${f.size}|${f.lastModified}`;
+    function loadResume() { try { return JSON.parse(localStorage.getItem(LS_RESUME)) || {}; } catch { return {}; } }
+    function setResume(file, id) {
+        const map = loadResume();
+        if (id) map[fileKey(file)] = id; else delete map[fileKey(file)];
+        localStorage.setItem(LS_RESUME, JSON.stringify(map));
+    }
+
+    // ---------- API key ----------
+    let keyRequired = true;
+    fetch('/Plugins/MediaUploader/Upload/Settings')
+        .then(r => r.ok ? r.json() : null)
+        .then(s => {
+            if (s && pick(s, 'requireAuthentication') === false) {
+                keyRequired = false;
+                $('apiKeyOptional').hidden = false;
+                $('apiKeyOptionalHint').hidden = false;
+            }
+        })
+        .catch(() => { /* older server: assume a key is required */ });
+    const savedKey = localStorage.getItem(LS_API_KEY);
+    if (savedKey) { apiKeyInput.value = savedKey; saveApiKeyCheckbox.checked = true; }
+    function persistApiKey() {
+        if (saveApiKeyCheckbox.checked) localStorage.setItem(LS_API_KEY, apiKeyInput.value.trim());
+        else localStorage.removeItem(LS_API_KEY);
+    }
+
+    // ---------- queue UI ----------
+    function addFiles(fileList) {
+        for (const file of fileList) {
+            if (queue.some(q => fileKey(q.file) === fileKey(file) && q.state !== 'done')) continue;
+            const li = document.createElement('li');
+            li.innerHTML = `<div class="row"><span class="name"></span><span class="size"></span><span class="state">Queued</span><button class="remove" title="Remove">&#x2715;</button></div><div class="bar"><div></div></div>`;
+            li.querySelector('.name').textContent = file.name;
+            li.querySelector('.name').title = file.name;
+            li.querySelector('.size').textContent = formatBytes(file.size);
+            const item = { file, el: li, state: 'queued', sent: 0 };
+            li.querySelector('.remove').addEventListener('click', () => {
+                if (item.state === 'uploading') return;
+                // Discard any partial data the server holds for this file.
+                const resumeId = loadResume()[fileKey(file)];
+                if (resumeId && item.state !== 'done') {
+                    setResume(file, null);
+                    request('DELETE', `${API}/${resumeId}`).catch(() => { /* expires server-side anyway */ });
+                }
+                queue = queue.filter(q => q !== item);
+                li.remove();
+                updateOverall();
+            });
+            queue.push(item);
+            queueEl.appendChild(li);
+        }
+        updateOverall();
+    }
+
+    function render(item, stateText) {
+        item.el.className = item.state;
+        const state = item.el.querySelector('.state');
+        state.textContent = stateText;
+        state.className = 'state ' + item.state;
+        state.title = item.error || '';
+        item.el.querySelector('.bar > div').style.width = `${item.file.size ? (item.sent / item.file.size) * 100 : 100}%`;
+        item.el.querySelector('.remove').style.visibility = item.state === 'uploading' ? 'hidden' : 'visible';
+    }
+
+    let speedSample = { t: 0, bytes: 0, rate: 0 };
+    function updateOverall() {
+        const active = queue.filter(q => q.state !== 'done' || running);
+        if (!queue.length) { overallEl.style.display = 'none'; return; }
+        const total = queue.reduce((s, q) => s + q.file.size, 0);
+        const sent = queue.reduce((s, q) => s + (q.state === 'done' ? q.file.size : q.sent), 0);
+        const done = queue.filter(q => q.state === 'done').length;
+        let text = `${done} / ${queue.length} files · ${formatBytes(sent)} of ${formatBytes(total)} (${total ? Math.floor(sent / total * 100) : 0}%)`;
+        if (running) {
+            const now = performance.now();
+            if (now - speedSample.t > 1000) {
+                if (speedSample.t) speedSample.rate = (sent - speedSample.bytes) / ((now - speedSample.t) / 1000);
+                speedSample = { t: now, bytes: sent, rate: speedSample.rate };
+            }
+            if (speedSample.rate > 0) {
+                const eta = (total - sent) / speedSample.rate;
+                text += ` · ${formatBytes(speedSample.rate)}/s · ${eta < 60 ? Math.ceil(eta) + 's' : Math.ceil(eta / 60) + ' min'} left`;
+            }
+        }
+        overallEl.textContent = text;
+        overallEl.style.display = active.length || done ? 'block' : 'none';
+    }
+
+    dropZone.addEventListener('click', () => !running && fileInput.click());
+    dropZone.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && !running) { e.preventDefault(); fileInput.click(); } });
+    fileInput.addEventListener('change', () => { addFiles(fileInput.files); fileInput.value = ''; });
+    ['dragenter', 'dragover'].forEach(ev => dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.add('dragover'); }));
+    ['dragleave', 'drop'].forEach(ev => dropZone.addEventListener(ev, (e) => { e.preventDefault(); dropZone.classList.remove('dragover'); }));
+    dropZone.addEventListener('drop', (e) => { if (!running) addFiles([...e.dataTransfer.files].filter(f => f.size > 0 || f.type)); });
+
+    // ---------- upload logic ----------
+    async function openSession(item, signal) {
+        const resumeId = loadResume()[fileKey(item.file)];
+        if (resumeId) {
+            try {
+                const s = await request('GET', `${API}/${resumeId}`, { signal });
+                if (pick(s, 'fileSize') === item.file.size) return s;
+            } catch (e) {
+                if (e.name === 'AbortError') throw e;
+                if (e instanceof HttpError && (e.status === 401 || e.status === 403)) throw e;
+                // Expired or unknown: start fresh.
+            }
+            setResume(item.file, null);
+        }
+        const s = await request('POST', API, { json: { FileName: item.file.name, FileSize: item.file.size }, signal });
+        setResume(item.file, pick(s, 'uploadId'));
+        return s;
+    }
+
+    async function uploadOne(item, signal) {
+        const file = item.file;
+        let session = await openSession(item, signal);
+        const id = pick(session, 'uploadId');
+        const chunkSize = pick(session, 'chunkSize');
+        let offset = pick(session, 'received');
+        if (offset > 0) render(item, `Resuming at ${Math.floor(offset / file.size * 100)}%`);
+
+        let attempt = 0;
+        while (offset < file.size) {
+            const end = Math.min(offset + chunkSize, file.size);
+            try {
+                const s = await request('PUT', `${API}/${id}?offset=${offset}`, {
+                    body: file.slice(offset, end),
+                    signal,
+                    onProgress: (loaded) => {
+                        item.sent = offset + loaded;
+                        render(item, `${Math.floor(item.sent / file.size * 100)}%`);
+                        updateOverall();
+                    },
+                });
+                offset = pick(s, 'received');
+                attempt = 0;
+            } catch (e) {
+                if (e.name === 'AbortError') throw e;
+                if (e instanceof HttpError && e.status === 409 && e.data && typeof pick(e.data, 'received') === 'number') {
+                    offset = pick(e.data, 'received'); // server tells us where to continue
+                    continue;
+                }
+                if (!(e instanceof HttpError) || !e.retryable || ++attempt > MAX_RETRIES) throw e;
+                const wait = Math.min(30000, 1000 * 2 ** (attempt - 1));
+                render(item, `Retrying in ${Math.round(wait / 1000)}s (${attempt}/${MAX_RETRIES})…`);
+                await sleep(wait, signal);
+                // Ask the server how much it really has before resending.
+                try { offset = pick(await request('GET', `${API}/${id}`, { signal }), 'received'); } catch (e2) { if (e2.name === 'AbortError') throw e2; }
+            }
+            item.sent = offset;
+            render(item, `${Math.floor(offset / file.size * 100)}%`);
+            updateOverall();
+        }
+
+        render(item, 'Finalizing…');
+        const done = await request('POST', `${API}/${id}/Complete`, { signal });
+        setResume(file, null);
+        return pick(done, 'savedAs');
+    }
+
+    async function runQueue() {
+        const apiKey = apiKeyInput.value.trim();
+        if (!apiKey && keyRequired) { showStatus('Error: Please enter an API Key.', 'error'); apiKeyInput.focus(); return; }
+        const pending = queue.filter(q => q.state !== 'done');
+        if (!pending.length) { showStatus('Error: Please select at least one file.', 'error'); return; }
+        persistApiKey();
+
+        running = true;
+        abortController = new AbortController();
+        uploadButton.disabled = true;
+        cancelButton.style.display = 'block';
+        speedSample = { t: 0, bytes: 0, rate: 0 };
+        showStatus(`Uploading ${pending.length} file(s)…`, 'info');
+
+        let ok = 0, failed = 0, cancelled = false;
+        for (const item of pending) {
+            if (abortController.signal.aborted) break;
+            item.state = 'uploading';
+            item.error = undefined;
+            render(item, 'Starting…');
+            try {
+                item.savedAs = await uploadOne(item, abortController.signal);
+                item.state = 'done';
+                item.sent = item.file.size;
+                render(item, item.savedAs && item.savedAs !== item.file.name ? `Saved as ${item.savedAs}` : 'Done');
+                ok++;
+            } catch (e) {
+                if (e.name === 'AbortError') {
+                    item.state = 'queued';
+                    render(item, 'Paused (resumable)');
+                    cancelled = true;
+                    break;
+                }
+                item.state = 'error';
+                item.error = e.message;
+                render(item, 'Failed');
+                failed++;
+                console.error(`Upload of ${item.file.name} failed`, e);
+                if (e instanceof HttpError && (e.status === 401 || e.status === 403)) {
+                    showStatus(e.message, 'error');
+                    break;
+                }
+            }
+            updateOverall();
+        }
+
+        running = false;
+        uploadButton.disabled = false;
+        cancelButton.style.display = 'none';
+        updateOverall();
+
+        if (cancelled) showStatus(`Paused. ${ok} uploaded. Press Start Upload to resume; remove a file with \u2715 to discard it.`, 'info');
+        else if (failed) {
+            const firstErr = queue.find(q => q.state === 'error')?.error;
+            if (!statusDiv.textContent.startsWith('Unauthorized') && !statusDiv.textContent.startsWith('Forbidden'))
+                showStatus(`${ok} uploaded, ${failed} failed${firstErr ? ` (${firstErr})` : ''}. Press Start Upload to retry.`, 'error');
+        } else showStatus(`Success: ${ok} file(s) uploaded.`, 'success');
+    }
+
+    uploadButton.addEventListener('click', () => { if (!running) runQueue(); });
+    cancelButton.addEventListener('click', () => abortController?.abort());
+    window.addEventListener('beforeunload', (e) => { if (running) { e.preventDefault(); e.returnValue = ''; } });
+})();
 </script>
 </body>
 </html>

@@ -5,7 +5,7 @@
     <title>Media Uploader Settings</title>
 </head>
 <body>
-<div id="mediaUploaderConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-linkbutton">
+<div id="mediaUploaderConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-linkbutton,emby-checkbox">
 
     <div data-role="header" data-position="fixed" class="header-fixed">
         <a is="emby-linkbutton" class="button-icon headerButton headerButton-settings" href="/web/index.html#!/dashboard.html">
@@ -25,6 +25,27 @@
                     <div class="fieldDescription">
                         Enter the full path on the server where uploaded files should be saved (e.g., <code>/media/uploads</code> or <code>C:\Jellyfin\Uploads</code>).
                         Ensure the Jellyfin server process has **write permissions** to this directory. This field is mandatory.
+                    </div>
+                </div>
+
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="txtChunkSizeMb">Upload Chunk Size (MiB):</label>
+                    <input id="txtChunkSizeMb" name="ChunkSizeMb" type="number" is="emby-input" min="1" max="64" step="1"/>
+                    <div class="fieldDescription">
+                        Files are uploaded in chunks of this size, so files of any size can be uploaded and interrupted uploads can resume.
+                        Default 16. Each chunk must fit within any request size limit of a reverse proxy in front of Jellyfin
+                        (e.g. nginx <code>client_max_body_size</code>, Cloudflare's 100 MB limit). Range 1&ndash;64.
+                    </div>
+                </div>
+
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="chkRequireAuthentication" name="RequireAuthentication" type="checkbox" is="emby-checkbox" />
+                        <span>Require an API key to upload</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">
+                        Recommended. When unchecked, <strong>anyone who can reach this server can upload files</strong> to the target path,
+                        and the upload page no longer asks for a key. Only turn this off on a trusted private network.
                     </div>
                 </div>
 
@@ -51,7 +72,7 @@
                         <strong>Generate an API Key:</strong> Each user needs their own API Key. Go to your user profile (click profile icon top right) &rarr; Settings &rarr; API Keys &rarr; Click the '+' icon to create a new key. Give it a descriptive name (e.g., "MediaUploader Key") and copy the generated key value.
                     </li>
                     <li style="margin-bottom: 10px;">
-                        <strong>Use the Upload Page:</strong> Open the link above. Paste your generated API Key into the designated field. Select the media file you want to upload and click "Start Upload". </li>
+                        <strong>Use the Upload Page:</strong> Open the link above. Paste your generated API Key into the designated field. Select or drag in one or more media files and click "Start Upload". Large uploads are chunked; if the connection drops, press "Start Upload" again (or re-add the same file after a reload) to resume. </li>
                     <li style="margin-bottom: 10px;">
                         <strong>API Key Storage (Security Warning):</strong> For convenience, the upload page can save the entered API Key in your browser's local storage, so you don't have to enter it every time.
                         <br>
@@ -71,6 +92,8 @@
         ApiClient.getPluginConfiguration(MediaUploaderConfig.pluginUniqueId).then(function (config) {
             // Populate the input field with the loaded value
             pageElement.querySelector('#txtUploadPath').value = config.UploadPath || ''; // Use empty string as fallback
+            pageElement.querySelector('#txtChunkSizeMb').value = config.ChunkSizeMb || 16;
+            pageElement.querySelector('#chkRequireAuthentication').checked = config.RequireAuthentication !== false;
 
             // (Optional) Dynamically adjust the displayed link if needed?
             // Usually the relative link /Plugins/... is correct.
@@ -87,6 +110,9 @@
         ApiClient.getPluginConfiguration(MediaUploaderConfig.pluginUniqueId).then(function (config) {
             // Read the value from the input field and update the config object
             config.UploadPath = pageElement.querySelector('#txtUploadPath').value;
+            var chunk = parseInt(pageElement.querySelector('#txtChunkSizeMb').value, 10);
+            config.ChunkSizeMb = isNaN(chunk) ? 16 : Math.min(64, Math.max(1, chunk));
+            config.RequireAuthentication = pageElement.querySelector('#chkRequireAuthentication').checked;
 
             // Send the updated configuration back to the server
             ApiClient.updatePluginConfiguration(MediaUploaderConfig.pluginUniqueId, config).then(function (result) {
